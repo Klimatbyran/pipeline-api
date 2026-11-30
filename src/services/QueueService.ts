@@ -1,5 +1,9 @@
 import { Job, JobType, Queue } from "bullmq";
-import startQueues, { JOB_STATUS, QUEUE_NAMES } from "../lib/bullmq";
+import startQueues, {
+  CALLBACK_HAND_OFF_JOB_OPTIONS,
+  JOB_STATUS,
+  QUEUE_NAMES,
+} from "../lib/bullmq";
 import type { RetentionJobRef } from "../lib/runRetention";
 import { BaseJob, DataJob, QueueStatus } from "../schemas/types";
 
@@ -260,36 +264,45 @@ export class QueueService {
   ): Promise<BaseJob> {
     const queue = await this.getQueue(queueName);
     const id = crypto.randomUUID();
-    const job = await queue.add("download " + url.slice(-20), {
-      ...(options?.data ? options.data : {}),
-      ...(options?.threadId ? { threadId: options.threadId } : {}),
-      ...(options?.forceReindex !== undefined
-        ? { forceReindex: options.forceReindex }
-        : {}),
-      ...(options?.requireEmissionsPresence !== undefined
-        ? { requireEmissionsPresence: options.requireEmissionsPresence }
-        : {}),
-      ...(options?.replaceAllEmissions !== undefined
-        ? { replaceAllEmissions: options.replaceAllEmissions }
-        : {}),
-      ...(options?.runOnly ? { runOnly: options.runOnly } : {}),
-      ...(options?.batchId ? { batchId: options.batchId } : {}),
-      ...(options?.tags?.length ? { tags: options.tags } : {}),
-      ...(options?.callbackUrl ? { callbackUrl: options.callbackUrl } : {}),
-      ...(options?.reportTypeSlug
-        ? { reportTypeSlug: options.reportTypeSlug }
-        : {}),
-      ...(options?.readImages !== undefined
-        ? { readImages: options.readImages }
-        : {}),
-      ...(options?.forceRedescribeImages !== undefined
-        ? { forceRedescribeImages: options.forceRedescribeImages }
-        : {}),
-      ...(options?.languages?.length ? { languages: options.languages } : {}),
-      autoApprove,
-      id,
-      url: url.trim(),
-    });
+    // callbackUrl hand-offs are invisible to RunRetentionService — apply
+    // age-based eviction at enqueue so they cannot pile up in Redis.
+    const jobOpts = options?.callbackUrl
+      ? CALLBACK_HAND_OFF_JOB_OPTIONS
+      : undefined;
+    const job = await queue.add(
+      "download " + url.slice(-20),
+      {
+        ...(options?.data ? options.data : {}),
+        ...(options?.threadId ? { threadId: options.threadId } : {}),
+        ...(options?.forceReindex !== undefined
+          ? { forceReindex: options.forceReindex }
+          : {}),
+        ...(options?.requireEmissionsPresence !== undefined
+          ? { requireEmissionsPresence: options.requireEmissionsPresence }
+          : {}),
+        ...(options?.replaceAllEmissions !== undefined
+          ? { replaceAllEmissions: options.replaceAllEmissions }
+          : {}),
+        ...(options?.runOnly ? { runOnly: options.runOnly } : {}),
+        ...(options?.batchId ? { batchId: options.batchId } : {}),
+        ...(options?.tags?.length ? { tags: options.tags } : {}),
+        ...(options?.callbackUrl ? { callbackUrl: options.callbackUrl } : {}),
+        ...(options?.reportTypeSlug
+          ? { reportTypeSlug: options.reportTypeSlug }
+          : {}),
+        ...(options?.readImages !== undefined
+          ? { readImages: options.readImages }
+          : {}),
+        ...(options?.forceRedescribeImages !== undefined
+          ? { forceRedescribeImages: options.forceRedescribeImages }
+          : {}),
+        ...(options?.languages?.length ? { languages: options.languages } : {}),
+        autoApprove,
+        id,
+        url: url.trim(),
+      },
+      jobOpts,
+    );
     return transformJobtoBaseJob(job);
   }
 

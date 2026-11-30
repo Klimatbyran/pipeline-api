@@ -83,6 +83,22 @@ export const DEFAULT_PIPELINE_JOB_OPTIONS = {
   },
 };
 
+/**
+ * Jobs with `callbackUrl` (climate-plans PDF hand-off, etc.) are excluded from
+ * run-level prune. Cap them here at enqueue time; cron trim is the safety net
+ * for older jobs that still have removeOnComplete:false.
+ * Ages in seconds (BullMQ KeepJobs). Keep in sync with
+ * DEFAULT_CALLBACK_HAND_OFF_*_MAX_AGE_MS in callbackHandOffRetention.ts.
+ */
+export const CALLBACK_HAND_OFF_JOB_OPTIONS = {
+  removeOnComplete: {
+    age: 24 * 60 * 60,
+  },
+  removeOnFail: {
+    age: 24 * 60 * 60,
+  },
+};
+
 async function startQueues() {
   const queues = Object.values(QUEUE_NAMES).map(
     (name) =>

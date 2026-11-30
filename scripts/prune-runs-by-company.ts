@@ -1,3 +1,4 @@
+import { trimCallbackHandOffJobs } from "../src/lib/callbackHandOffRetention";
 import { trimInfraQueues } from "../src/lib/infraQueueRetention";
 import {
   DEFAULT_FAILED_MAX_AGE_MS,
@@ -92,12 +93,13 @@ async function main() {
 
   console.log("Prune summary:", result);
 
-  // Infra ticks/sweeps have no company/threadId. Skip when the operator scoped
-  // prune to one company — global infra trim would be a surprise side effect.
-  // Trim failures must not fail the cron after a successful run prune.
+  // Infra ticks/sweeps and callbackUrl hand-offs are not company-scoped.
+  // Skip when the operator scoped prune to one company — global trims would
+  // be a surprise side effect. Trim failures must not fail the cron after a
+  // successful run prune.
   if (company) {
     console.log(
-      "Skipping infra queue trim (company-scoped prune; infra has no company)",
+      "Skipping infra / callback hand-off trim (company-scoped prune)",
     );
   } else {
     try {
@@ -105,6 +107,12 @@ async function main() {
       console.log("Infra queue trim:", infra);
     } catch (error) {
       console.error("Infra queue trim failed:", error);
+    }
+    try {
+      const handOff = await trimCallbackHandOffJobs({ dryRun });
+      console.log("Callback hand-off trim:", handOff);
+    } catch (error) {
+      console.error("Callback hand-off trim failed:", error);
     }
   }
 }

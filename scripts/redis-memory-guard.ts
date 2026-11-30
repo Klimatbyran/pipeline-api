@@ -1,12 +1,17 @@
 /**
  * Periodic Redis memory guard for BullMQ.
  *
- * - At >= 70%: prune every non-live (terminal) pipeline run — completed,
- *   failed, skipped — so Redis can recover. Live/active runs are never removed
- *   on this path. Discord webhook fires after with run/job counts.
- * - At >= 85%: emergency fail-safe — clear every pipeline run including live /
- *   active / waiting jobs (unlock + remove). Prefer interrupting in-flight
- *   work over Redis OOM / noeviction write failures. Discord webhook fires after.
+ * Always (including below prune threshold):
+ * - Trim infra queues (pipelineAutoRun / chromaSweep count caps).
+ * - Trim callbackUrl hand-offs (climate-plans parse/docling) older than 24h.
+ *
+ * - At >= 70%: prune every non-live (terminal) company pipeline run — and drop
+ *   every terminal callbackUrl hand-off (maxAge 0). Live company runs are never
+ *   removed on this path. Discord webhook fires after with run/job counts.
+ * - At >= 85%: emergency fail-safe — clear every company pipeline run including
+ *   live / active / waiting (unlock + remove), and live callbackUrl hand-offs.
+ *   Prefer interrupting in-flight work over Redis OOM / noeviction write
+ *   failures. Discord webhook fires after.
  *
  * There is no soft alert-only band below prune — Discord only fires when a
  * prune or force-clear actually runs.
@@ -15,6 +20,7 @@
  * hung Redis/BullMQ connection cannot block every future scheduled run forever
  * under concurrencyPolicy: Forbid — same failure mode as prune-runs-by-company.
  */
+import { trimCallbackHandOffJobs } from '../src/lib/callbackHandOffRetention'
 import { trimInfraQueues } from '../src/lib/infraQueueRetention'
 import { getRedisClient, waitForRedisReady } from '../src/lib/redis-client'
 import { getRedisMemorySnapshot } from '../src/lib/redisMemory'
@@ -133,8 +139,9 @@ async function main() {
     skipReason: decision.skipReason,
   })
 
-  // Trim threadId-less infra queues first. Run prune never sees them, and under
-  // memory pressure freeing tick/sweep backlog before a heavy prune reduces the
+  // Trim threadId-less infra queues + callbackUrl hand-offs first. Run prune
+  // never sees either (no threadId / skipped when callbackUrl is set). Under
+  // memory pressure freeing that backlog before a heavy prune reduces the
   // chance Redis rejects writes mid-prune (maxmemory + noeviction).
   // Trim failures must not abort the cron — log and continue to run prune.
   try {
@@ -142,6 +149,23 @@ async function main() {
     console.info('[RedisMemoryGuard] infra queue trim', infra)
   } catch (error) {
     console.error('[RedisMemoryGuard] infra queue trim failed', error)
+  }
+
+  // Age-based by default; under pressure drop all terminal (and live at
+  // fail-safe) callbackUrl jobs that RunRetentionService ignores.
+  try {
+    const handOff = await trimCallbackHandOffJobs({
+      dryRun,
+      ...(decision.shouldPruneAllTerminal || decision.shouldForceClearAll
+        ? { completedMaxAgeMs: 0, failedMaxAgeMs: 0 }
+        : {}),
+      ...(decision.shouldForceClearAll
+        ? { includeLive: true, forceRemoveLocked: true }
+        : {}),
+    })
+    console.info('[RedisMemoryGuard] callback hand-off trim', handOff)
+  } catch (error) {
+    console.error('[RedisMemoryGuard] callback hand-off trim failed', error)
   }
 
   if (decision.skipReason) {
