@@ -1,4 +1,4 @@
-import type { Job, JobType, Queue } from "bullmq";
+import { Job, type JobType, Queue } from "bullmq";
 import { QUEUE_NAMES } from "./bullmq";
 import redis from "../config/redis";
 import { isLiveJobStatus, LIVE_JOB_STATUSES } from "./runRetention";
@@ -13,8 +13,11 @@ import { isLiveJobStatus, LIVE_JOB_STATUSES } from "./runRetention";
  * debugging; under memory pressure drop all terminal hand-offs (and live ones
  * on the fail-safe path).
  *
- * Age defaults match the failed-company-run window (24h). Keep in sync with
- * garbo `withCallbackHandOffJobOpts` enqueue caps where possible.
+ * Do NOT use BullMQ `removeOnComplete: { age }` on these jobs at enqueue time:
+ * that Lua path deletes every job in the queue's completed set older than
+ * `age`, including company-report jobs Jobbstatus still needs.
+ *
+ * Age defaults match the failed-company-run window (24h).
  */
 export const DEFAULT_CALLBACK_HAND_OFF_COMPLETED_MAX_AGE_MS =
   24 * 60 * 60 * 1000;
@@ -22,6 +25,12 @@ export const DEFAULT_CALLBACK_HAND_OFF_FAILED_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 /** Cap removals per status per queue per pass — same budget as infra trim. */
 export const CALLBACK_HAND_OFF_TRIM_BATCH_SIZE = 500;
+
+/**
+ * Page size for getJobs. Full BullMQ payloads (legacy markdown/thumbnails) can
+ * be huge — keep pages small so the cron heap stays under --max-old-space-size.
+ */
+export const CALLBACK_HAND_OFF_SCAN_PAGE_SIZE = 50;
 
 /** Queues that can carry callbackUrl hand-offs today. */
 export const CALLBACK_HAND_OFF_QUEUES = [
@@ -42,6 +51,7 @@ export type CallbackHandOffTrimOptions = {
   forceRemoveLocked?: boolean;
   nowMs?: number;
   batchSize?: number;
+  pageSize?: number;
 };
 
 export type CallbackHandOffQueueTrimResult = {
@@ -126,6 +136,26 @@ export function shouldRemoveCallbackHandOffJob(
   return options.nowMs - anchor >= maxAgeMs;
 }
 
+/**
+ * Oldest-first scored sets: once a job is newer than the age cutoff, every
+ * later job is too. Used to stop paging early on the routine age trim.
+ *
+ * @internal exported for unit tests
+ */
+export function isPastAgeCutoff(
+  job: {
+    finishedOn?: number | null;
+    timestamp?: number | null;
+  },
+  maxAgeMs: number,
+  nowMs: number,
+): boolean {
+  if (maxAgeMs <= 0) return false;
+  const anchor = jobAnchorMs(job);
+  if (anchor <= 0) return false;
+  return nowMs - anchor < maxAgeMs;
+}
+
 async function clearJobLocks(queue: Queue, jobId: string): Promise<void> {
   const client = await queue.client;
   const jobKey = queue.toKey(jobId);
@@ -172,10 +202,21 @@ async function removeHandOffJob(
   }
 }
 
+function maxAgeForStatus(
+  status: string,
+  completedMaxAgeMs: number,
+  failedMaxAgeMs: number,
+): number {
+  if (status === "completed") return completedMaxAgeMs;
+  if (status === "failed") return failedMaxAgeMs;
+  return 0;
+}
+
 /**
- * One pass over oldest-first jobs for a status: remove matching callbackUrl
- * jobs up to `batchSize`. Cron ticks catch up over subsequent runs (same
- * pattern as infra trimJobSet — avoids infinite loops on locked jobs).
+ * Page oldest-first through a status set and remove matching callbackUrl jobs
+ * up to `batchSize`. For age-based terminal trims, stop once jobs are newer
+ * than the cutoff (sorted sets). Live / maxAge-0 paths page until the budget
+ * is spent or the set ends — so a prefix of company jobs cannot hide hand-offs.
  *
  * @internal exported for unit tests
  */
@@ -189,6 +230,7 @@ export async function trimCallbackHandOffStatus(
     forceRemoveLocked: boolean;
     nowMs: number;
     batchSize: number;
+    pageSize: number;
     dryRun: boolean;
   },
 ): Promise<number> {
@@ -196,30 +238,71 @@ export async function trimCallbackHandOffStatus(
   const total = counts[status] ?? 0;
   if (total === 0) return 0;
 
-  // Scan a window larger than batchSize so company jobs interleaved with
-  // hand-offs do not starve the trim; still cap work per pass.
-  const scanSize = Math.min(total, Math.max(options.batchSize * 2, 100));
-  const page = await queue.getJobs([status], 0, scanSize - 1, true);
+  const maxAgeMs = maxAgeForStatus(
+    status,
+    options.completedMaxAgeMs,
+    options.failedMaxAgeMs,
+  );
+  const canEarlyStop =
+    !isLiveJobStatus(status) && maxAgeMs > 0 && !options.includeLive;
 
   let removed = 0;
-  for (const job of page) {
-    if (removed >= options.batchSize) break;
-    if (
-      !shouldRemoveCallbackHandOffJob(job, status, {
-        completedMaxAgeMs: options.completedMaxAgeMs,
-        failedMaxAgeMs: options.failedMaxAgeMs,
-        includeLive: options.includeLive,
-        nowMs: options.nowMs,
-      })
-    ) {
-      continue;
+  let start = 0;
+
+  while (removed < options.batchSize) {
+    const page = await queue.getJobs(
+      [status],
+      start,
+      start + options.pageSize - 1,
+      true,
+    );
+    if (page.length === 0) break;
+
+    let removedInPage = 0;
+    let hitYoungJob = false;
+
+    for (const job of page) {
+      if (removed >= options.batchSize) break;
+
+      if (canEarlyStop && isPastAgeCutoff(job, maxAgeMs, options.nowMs)) {
+        hitYoungJob = true;
+        break;
+      }
+
+      if (
+        !shouldRemoveCallbackHandOffJob(job, status, {
+          completedMaxAgeMs: options.completedMaxAgeMs,
+          failedMaxAgeMs: options.failedMaxAgeMs,
+          includeLive: options.includeLive,
+          nowMs: options.nowMs,
+        })
+      ) {
+        continue;
+      }
+
+      if (options.dryRun) {
+        removed += 1;
+        removedInPage += 1;
+        continue;
+      }
+      if (await removeHandOffJob(queue, job, options.forceRemoveLocked)) {
+        removed += 1;
+        removedInPage += 1;
+      }
     }
+
+    if (hitYoungJob) break;
+
+    // Removals shift the scored set — stay at the same start index so the
+    // next page is the new oldest remaining. Advance only when the page had
+    // no removals (all skipped / dry-run counted without delete).
     if (options.dryRun) {
-      removed += 1;
-      continue;
-    }
-    if (await removeHandOffJob(queue, job, options.forceRemoveLocked)) {
-      removed += 1;
+      // Dry-run does not shift Redis; advance to avoid an infinite loop.
+      if (page.length < options.pageSize) break;
+      start += options.pageSize;
+    } else if (removedInPage === 0) {
+      if (page.length < options.pageSize) break;
+      start += options.pageSize;
     }
   }
 
@@ -238,6 +321,7 @@ export async function trimCallbackHandOffJobs(
   const forceRemoveLocked = options.forceRemoveLocked ?? false;
   const nowMs = options.nowMs ?? Date.now();
   const batchSize = options.batchSize ?? CALLBACK_HAND_OFF_TRIM_BATCH_SIZE;
+  const pageSize = options.pageSize ?? CALLBACK_HAND_OFF_SCAN_PAGE_SIZE;
 
   const queues: CallbackHandOffQueueTrimResult[] = [];
   let totalRemoved = 0;
@@ -253,6 +337,7 @@ export async function trimCallbackHandOffJobs(
         forceRemoveLocked,
         nowMs,
         batchSize,
+        pageSize,
         dryRun,
       };
 
