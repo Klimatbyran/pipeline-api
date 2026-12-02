@@ -83,6 +83,12 @@ export const DEFAULT_PIPELINE_JOB_OPTIONS = {
   },
 };
 
+// Do NOT add removeOnComplete:{age} for callbackUrl hand-offs at enqueue.
+// BullMQ's moveToFinished Lua deletes *every* job in that queue's completed
+// set older than `age` when any job with that opt finishes — including
+// company-report jobs Jobbstatus still needs. Hand-offs are trimmed by
+// callbackHandOffRetention (filters on callbackUrl) instead.
+
 async function startQueues() {
   const queues = Object.values(QUEUE_NAMES).map(
     (name) =>
