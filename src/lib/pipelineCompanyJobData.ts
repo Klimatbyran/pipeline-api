@@ -16,6 +16,10 @@ export function companyJobDataForUrl(
   if (!ctx) return {}
 
   const data: Record<string, unknown> = {}
+  // Per report, so only from the URL's own context, never the shared one.
+  if (perUrl?.registryReportId?.trim()) {
+    data.registryReportId = perUrl.registryReportId.trim()
+  }
   if (ctx.companyId?.trim()) {
     data.companyId = ctx.companyId.trim()
   }

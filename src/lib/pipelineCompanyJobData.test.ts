@@ -26,6 +26,18 @@ describe('pipelineCompanyJobData', () => {
     )
   })
 
+  it('passes the registry report id from the url context only', () => {
+    assert.deepEqual(
+      companyJobDataForUrl('https://example.com/a.pdf', {
+        urlContexts: [
+          { url: 'https://example.com/a.pdf', registryReportId: ' rep1 ' },
+        ],
+        pipelineCompany: { companyName: 'Meta' },
+      }),
+      { registryReportId: 'rep1' }
+    )
+  })
+
   it('falls back to pipelineCompany for all urls', () => {
     assert.deepEqual(
       mergeJobDataWithCompanyContext(
