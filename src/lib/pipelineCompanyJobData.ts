@@ -12,17 +12,28 @@ export function companyJobDataForUrl(
   body: Pick<AddJobBody, 'urlContexts' | 'pipelineCompany'>
 ): Record<string, unknown> {
   const perUrl = body.urlContexts?.find((ctx) => ctx.url === url)
-  const ctx = perUrl ?? body.pipelineCompany
-  if (!ctx) return {}
+  // A URL context that only carries a registry report id says nothing about
+  // the company: keep the shared pipelineCompany for those fields.
+  const perUrlHasCompany = Boolean(
+    perUrl?.companyId?.trim() ||
+      perUrl?.companyName?.trim() ||
+      perUrl?.wikidataId?.trim()
+  )
+  const ctx = perUrlHasCompany ? perUrl : body.pipelineCompany
+  if (!ctx && !perUrl) return {}
 
   const data: Record<string, unknown> = {}
-  if (ctx.companyId?.trim()) {
+  // Per report, so only from the URL's own context, never the shared one.
+  if (perUrl?.registryReportId?.trim()) {
+    data.registryReportId = perUrl.registryReportId.trim()
+  }
+  if (ctx?.companyId?.trim()) {
     data.companyId = ctx.companyId.trim()
   }
-  if (ctx.companyName?.trim()) {
+  if (ctx?.companyName?.trim()) {
     data.companyName = ctx.companyName.trim()
   }
-  if (ctx.wikidataId?.trim()) {
+  if (ctx?.wikidataId?.trim()) {
     data.wikidata = { node: ctx.wikidataId.trim() }
   }
   return data

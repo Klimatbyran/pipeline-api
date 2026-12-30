@@ -62,6 +62,14 @@ export const pipelineCompanyContextSchema = z.object({
 
 export const addQueueJobUrlContextSchema = pipelineCompanyContextSchema.extend({
   url: z.string().url(),
+  registryReportId: z
+    .string()
+    .min(1)
+    .max(100)
+    .optional()
+    .describe(
+      'Registry Report id this URL was started from. Links the run to the report so its stage is tracked; without it the run is matched by URL.'
+    ),
 })
 
 export const addQueueJobBodySchema = z.object({
